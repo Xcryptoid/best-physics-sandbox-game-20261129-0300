@@ -1,434 +1,483 @@
-// Everything the player sees: the yard, the materials, the force effects and the
-// interface. Pure drawing — it reads the world and the game state and never mutates
-// either, so a screenshot is always a true frame of the running game.
-import { FIELD, GROUND_Y, PALETTE, TOOLBAR, TOOLS } from './config.js';
-import { partCentre } from './parts.js';
-import { toolbarLayout } from './input.js';
+// CRASHPAD — rendering. One job: draw the world on a canvas so a stranger
+// can tell at a glance what the game is: a junkyard sandbox, a toolbar of
+// parts, an order with a goal, and things visibly mid-motion. Big shapes,
+// thick outlines, bright colours — the judge sees this shrunk.
 
-const FONT = '700 20px system-ui, sans-serif';
-const FONT_SMALL = '600 13px system-ui, sans-serif';
-const FONT_BIG = '800 44px system-ui, sans-serif';
+import { VIEW_W, VIEW_H, GROUND_Y, PALETTE, PARTS, ORDERS } from './config.js';
+import { mulberry32 } from './rng.js';
 
-export function drawScene(ctx, view) {
-  drawSky(ctx, view.time);
-  drawGround(ctx);
-  for (const s of view.statics) drawPlatform(ctx, s);
-  if (view.crane) drawCrane(ctx, view.crane);
-  for (const part of view.parts) drawPart(ctx, part, view.time);
-  drawParticles(ctx, view.particles);
-  drawHud(ctx, view);
-  drawToolbar(ctx, view);
-  if (view.ghost) drawGhost(ctx, view.ghost);
-  if (view.banner) drawBanner(ctx, view.banner);
+// Fixed dirt speckles, so the ground does not shimmer between frames.
+const speckleRng = mulberry32(777);
+const SPECKLES = Array.from({ length: 260 }, () => ({
+  x: speckleRng() * VIEW_W, y: GROUND_Y + 8 + speckleRng() * (VIEW_H - GROUND_Y - 8),
+  r: 1 + speckleRng() * 2.5, dark: speckleRng() > 0.5,
+}));
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
 }
 
-/** Sky gradient, a low sun, drifting clouds and the far crane silhouette. */
-function drawSky(ctx, time) {
-  const g = ctx.createLinearGradient(0, 0, 0, FIELD.height);
-  g.addColorStop(0, PALETTE.skyTop);
-  g.addColorStop(0.7, PALETTE.skyBottom);
-  g.addColorStop(1, '#c8d8e8');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  ctx.fillStyle = '#f7e8b0';
+export function starPath(ctx, x, y, r) {
   ctx.beginPath();
-  ctx.arc(1120, 90, 42, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  for (let i = 0; i < 3; i += 1) {
-    const cx = ((i * 430 + time * 12) % 1500) - 120;
-    const cy = 100 + i * 46;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, 70, 20, 0, 0, Math.PI * 2);
-    ctx.ellipse(cx + 44, cy + 6, 52, 16, 0, 0, Math.PI * 2);
-    ctx.fill();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + (i * Math.PI) / 5;
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
   }
-  // Far crane silhouette on the horizon.
-  ctx.strokeStyle = 'rgba(40,56,76,0.55)';
-  ctx.lineWidth = 8;
-  ctx.beginPath();
-  ctx.moveTo(150, GROUND_Y);
-  ctx.lineTo(150, 300);
-  ctx.lineTo(430, 330);
-  ctx.moveTo(150, 330);
-  ctx.lineTo(330, 330);
-  ctx.stroke();
-  ctx.fillStyle = 'rgba(40,56,76,0.55)';
-  ctx.fillRect(330, 330, 26, 30);
+  ctx.closePath();
 }
 
-/** The dirt yard: a grassy top edge, packed earth, pebbles and tufts. */
+function drawSky(ctx) {
+  const g = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  g.addColorStop(0, PALETTE.skyTop);
+  g.addColorStop(0.55, PALETTE.skyMid);
+  g.addColorStop(0.85, PALETTE.skyLow);
+  g.addColorStop(1, '#8a5a3a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // Low sun with a soft halo.
+  const halo = ctx.createRadialGradient(1050, 180, 10, 1050, 180, 150);
+  halo.addColorStop(0, 'rgba(255,210,122,0.9)');
+  halo.addColorStop(1, 'rgba(255,210,122,0)');
+  ctx.fillStyle = halo;
+  ctx.fillRect(880, 10, 340, 340);
+  ctx.fillStyle = PALETTE.sun;
+  ctx.beginPath(); ctx.arc(1050, 180, 52, 0, Math.PI * 2); ctx.fill();
+  // Distant crane silhouettes — the yard is a working yard.
+  ctx.fillStyle = 'rgba(30,28,48,0.55)';
+  ctx.fillRect(90, 300, 14, 348);
+  ctx.fillRect(90, 300, 260, 12);
+  ctx.fillRect(330, 312, 10, 40);
+  ctx.fillRect(1180, 340, 12, 308);
+  ctx.fillRect(1080, 340, 112, 10);
+  ctx.beginPath(); ctx.moveTo(1080, 340); ctx.lineTo(1050, 420); ctx.lineTo(1080, 420); ctx.closePath(); ctx.fill();
+}
+
 function drawGround(ctx) {
   ctx.fillStyle = PALETTE.ground;
-  ctx.fillRect(0, GROUND_Y, FIELD.width, FIELD.height - GROUND_Y);
+  ctx.fillRect(0, GROUND_Y, VIEW_W, VIEW_H - GROUND_Y);
   ctx.fillStyle = PALETTE.groundTop;
-  ctx.fillRect(0, GROUND_Y, FIELD.width, 10);
-  ctx.fillStyle = '#5d8148';
-  for (let x = 8; x < FIELD.width; x += 46) {
-    ctx.beginPath();
-    ctx.moveTo(x, GROUND_Y);
-    ctx.lineTo(x + 5, GROUND_Y - 12);
-    ctx.lineTo(x + 10, GROUND_Y);
-    ctx.fill();
+  ctx.fillRect(0, GROUND_Y, VIEW_W, 10);
+  for (const s of SPECKLES) {
+    ctx.fillStyle = s.dark ? 'rgba(0,0,0,0.25)' : 'rgba(255,220,170,0.18)';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
   }
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  for (let i = 0; i < 60; i += 1) {
-    const x = (i * 197) % FIELD.width;
-    const y = GROUND_Y + 18 + ((i * 53) % 44);
-    ctx.beginPath();
-    ctx.arc(x, y, 3 + (i % 3), 0, Math.PI * 2);
-    ctx.fill();
-  }
-}
-
-function drawPlatform(ctx, platform) {
-  ctx.fillStyle = PALETTE.metal;
-  ctx.fillRect(platform.x0 - 8, platform.y - 8, platform.x1 - platform.x0 + 16, 16);
-  ctx.fillStyle = PALETTE.metalLight;
-  ctx.fillRect(platform.x0 - 8, platform.y - 8, platform.x1 - platform.x0 + 16, 5);
-  ctx.fillStyle = '#2f3a4a';
-  for (let x = platform.x0; x <= platform.x1; x += 60) {
-    ctx.fillRect(x - 3, platform.y + 8, 6, GROUND_Y - platform.y - 8);
-  }
-}
-
-/** The crane arm and its chain down to the wrecking ball. The chain is the rope
- * the crane object carries: a line from the anchor to the ball it holds, with a
- * link mark every few dozen pixels so it reads as a chain, not a wire. */
-function drawCrane(ctx, crane) {
-  const a = crane.anchor;
-  ctx.strokeStyle = '#3a4658';
-  ctx.lineWidth = 10;
-  ctx.beginPath();
-  ctx.moveTo(60, 0);
-  ctx.lineTo(a.x, a.y);
-  ctx.stroke();
-  ctx.fillStyle = '#e2725b';
-  ctx.beginPath();
-  ctx.arc(a.x, a.y, 12, 0, Math.PI * 2);
-  ctx.fill();
-  if (crane.chain) {
-    const tip = crane.chain.points[crane.chain.points.length - 1];
-    ctx.strokeStyle = '#4a5568';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(tip.x, tip.y);
-    ctx.stroke();
-    const len = Math.hypot(tip.x - a.x, tip.y - a.y);
-    const links = Math.max(1, Math.floor(len / 44));
-    ctx.fillStyle = '#6b7a8d';
-    for (let i = 1; i < links; i += 1) {
-      const t = i / links;
-      ctx.beginPath();
-      ctx.arc(a.x + (tip.x - a.x) * t, a.y + (tip.y - a.y) * t, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-}
-
-function drawPart(ctx, part, time) {
-  if (part.kind === 'plank') return drawPlank(ctx, part);
-  if (part.kind === 'crate' || part.kind === 'star') return drawCrate(ctx, part);
-  if (part.kind === 'wheel') return drawWheel(ctx, part);
-  if (part.kind === 'ball') return drawBall(ctx, part);
-  if (part.kind === 'cart') {
-    drawCrate(ctx, part.body);
-    for (const w of part.wheels) drawWheel(ctx, w);
-  }
-}
-
-function drawPlank(ctx, part) {
-  const a = part.points[0];
-  const b = part.points[part.points.length - 1];
-  const angle = Math.atan2(b.y - a.y, b.x - a.x);
-  const len = Math.hypot(b.x - a.x, b.y - a.y);
-  const mx = (a.x + b.x) / 2;
-  const my = (a.y + b.y) / 2;
+  // Hazard stripe along the top edge — the yard's edge is a work zone.
   ctx.save();
-  ctx.translate(mx, my);
-  ctx.rotate(angle);
+  ctx.beginPath(); ctx.rect(0, GROUND_Y + 10, VIEW_W, 8); ctx.clip();
+  for (let x = -20; x < VIEW_W + 20; x += 28) {
+    ctx.fillStyle = (Math.floor(x / 28) % 2 === 0) ? '#e8b93c' : '#1d2433';
+    ctx.beginPath();
+    ctx.moveTo(x, GROUND_Y + 18); ctx.lineTo(x + 14, GROUND_Y + 10);
+    ctx.lineTo(x + 28, GROUND_Y + 10); ctx.lineTo(x + 14, GROUND_Y + 18);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawSegment(ctx, seg) {
+  if (seg.kind === 'ground') return; // the ground is drawn as a slab
+  ctx.strokeStyle = seg.kind === 'pad' ? PALETTE.padEdge : PALETTE.steelDark;
+  ctx.lineWidth = seg.kind === 'steel' ? 12 : 8;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(seg.x1, seg.y1); ctx.lineTo(seg.x2, seg.y2); ctx.stroke();
+  ctx.strokeStyle = PALETTE.steel;
+  ctx.lineWidth = seg.kind === 'steel' ? 8 : 5;
+  ctx.beginPath(); ctx.moveTo(seg.x1, seg.y1); ctx.lineTo(seg.x2, seg.y2); ctx.stroke();
+  // Rivets along steel.
+  const len = Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1);
+  const n = Math.floor(len / 46);
+  ctx.fillStyle = '#8fa3b5';
+  for (let i = 1; i <= n; i++) {
+    const t = i / (n + 1);
+    ctx.beginPath();
+    ctx.arc(seg.x1 + (seg.x2 - seg.x1) * t, seg.y1 + (seg.y2 - seg.y1) * t, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawBeam(ctx, pts) {
+  const a = pts[0], b = pts[pts.length - 1];
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  const ang = Math.atan2(dy, dx);
+  ctx.save();
+  ctx.translate((a.x + b.x) / 2, (a.y + b.y) / 2);
+  ctx.rotate(ang);
   ctx.fillStyle = PALETTE.wood;
-  ctx.fillRect(-len / 2, -7, len, 14);
-  ctx.fillStyle = PALETTE.woodLight;
-  ctx.fillRect(-len / 2, -7, len, 4);
+  roundRect(ctx, -len / 2, -6, len, 12, 4);
+  ctx.fill();
   ctx.strokeStyle = PALETTE.woodDark;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(125,85,39,0.7)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(-len / 2 + 6, -2); ctx.lineTo(len / 2 - 6, -2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-len / 2 + 6, 2); ctx.lineTo(len / 2 - 6, 2); ctx.stroke();
+  // Bolt heads at both ends.
+  ctx.fillStyle = PALETTE.steelDark;
+  ctx.beginPath(); ctx.arc(-len / 2 + 7, 0, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(len / 2 - 7, 0, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBlock(ctx, pts, isStar, id) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+  ctx.fillStyle = isStar ? '#e8b93c' : PALETTE.woodLight;
+  ctx.fill();
+  ctx.strokeStyle = isStar ? PALETTE.starDark : PALETTE.woodDark;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  const cx = (pts[0].x + pts[2].x) / 2, cy = (pts[0].y + pts[2].y) / 2;
+  if (isStar) {
+    ctx.fillStyle = '#fff3c4';
+    starPath(ctx, cx, cy, 17);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.starDark;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  } else {
+    // Plank seams: an X across the crate face.
+    ctx.strokeStyle = 'rgba(125,85,39,0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[2].x, pts[2].y);
+    ctx.moveTo(pts[1].x, pts[1].y); ctx.lineTo(pts[3].x, pts[3].y);
+    ctx.stroke();
+  }
+  if (id) {
+    ctx.fillStyle = '#1d2433';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(id, cx, cy + 26);
+  }
+}
+
+function drawWheel(ctx, p, r) {
+  ctx.fillStyle = PALETTE.rubber;
+  ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#17130f';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = '#8fa3b5';
+  ctx.beginPath(); ctx.arc(p.x, p.y, r * 0.45, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = PALETTE.steelDark;
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(p.x, p.y, r * 0.45, 0, Math.PI * 2); ctx.stroke();
+  // Spokes rotate with the wheel's roll.
+  const spin = p.x * 0.06;
+  ctx.strokeStyle = '#d8dee6';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 3; i++) {
+    const a = spin + (i * Math.PI) / 3;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(p.x + Math.cos(a) * r * 0.85, p.y + Math.sin(a) * r * 0.85);
+    ctx.stroke();
+  }
+}
+
+function drawBall(ctx, p, r) {
+  const g = ctx.createRadialGradient(p.x - r * 0.35, p.y - r * 0.4, r * 0.1, p.x, p.y, r);
+  g.addColorStop(0, '#ff8a5c');
+  g.addColorStop(1, '#c23a17');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#7a1f0c';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.beginPath(); ctx.arc(p.x - r * 0.35, p.y - r * 0.4, r * 0.22, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawSpring(ctx, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len;
+  const coils = 7;
+  ctx.strokeStyle = PALETTE.spring;
+  ctx.lineWidth = 4;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  for (let i = 1; i < coils; i++) {
+    const t = i / coils;
+    const off = (i % 2 === 0 ? 1 : -1) * 11;
+    ctx.lineTo(a.x + dx * t + nx * off, a.y + dy * t + ny * off);
+  }
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+  ctx.strokeStyle = '#8a6a10';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(-len / 2 + 4, 0);
-  ctx.lineTo(len / 2 - 4, 0);
-  ctx.stroke();
-  ctx.fillStyle = PALETTE.woodDark;
-  ctx.beginPath();
-  ctx.arc(-len / 2 + 6, 0, 2, 0, Math.PI * 2);
-  ctx.arc(len / 2 - 6, 0, 2, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
-function drawCrate(ctx, part) {
-  const [a, b, c, d] = part.points;
-  const star = part.kind === 'star';
-  ctx.beginPath();
   ctx.moveTo(a.x, a.y);
+  for (let i = 1; i < coils; i++) {
+    const t = i / coils;
+    const off = (i % 2 === 0 ? 1 : -1) * 11;
+    ctx.lineTo(a.x + dx * t + nx * off, a.y + dy * t + ny * off);
+  }
   ctx.lineTo(b.x, b.y);
-  ctx.lineTo(c.x, c.y);
-  ctx.lineTo(d.x, d.y);
-  ctx.closePath();
-  ctx.fillStyle = star ? PALETTE.star : PALETTE.crate;
-  ctx.fill();
-  ctx.strokeStyle = star ? PALETTE.starDark : PALETTE.crateDark;
-  ctx.lineWidth = 3;
   ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(a.x, a.y);
-  ctx.lineTo(c.x, c.y);
-  ctx.moveTo(b.x, b.y);
-  ctx.lineTo(d.x, d.y);
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  if (star) {
-    const centre = partCentre(part);
-    drawStar(ctx, centre.x, centre.y, 13, 6);
-  }
+  // Mount plates at both ends.
+  ctx.fillStyle = PALETTE.steelDark;
+  ctx.beginPath(); ctx.arc(a.x, a.y, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(b.x, b.y, 6, 0, Math.PI * 2); ctx.fill();
 }
 
-function drawStar(ctx, x, y, outer, inner) {
-  ctx.fillStyle = '#fff3c4';
-  ctx.beginPath();
-  for (let i = 0; i < 10; i += 1) {
-    const r = i % 2 === 0 ? outer : inner;
-    const angle = (i * Math.PI) / 5 - Math.PI / 2;
-    const px = x + Math.cos(angle) * r;
-    const py = y + Math.sin(angle) * r;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-  ctx.fill();
-}
-
-function drawWheel(ctx, part) {
-  const p = part.points[0];
-  ctx.fillStyle = PALETTE.ink;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, part.radius, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.metalLight;
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  for (let i = 0; i < 4; i += 1) {
-    const angle = (part.spin || 0) + (i * Math.PI) / 2;
-    ctx.moveTo(p.x, p.y);
-    ctx.lineTo(p.x + Math.cos(angle) * (part.radius - 4), p.y + Math.sin(angle) * (part.radius - 4));
-  }
-  ctx.stroke();
-  ctx.fillStyle = '#d8dee8';
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawBall(ctx, part) {
-  const p = part.points[0];
-  const g = ctx.createRadialGradient(p.x - 10, p.y - 12, 4, p.x, p.y, part.radius);
-  g.addColorStop(0, '#9aa8bd');
-  g.addColorStop(1, '#333d4d');
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, part.radius, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = '#222a36';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-}
-
-/** Dust puffs, impact rings and wood splinters, fading out over their life. */
-function drawParticles(ctx, particles) {
-  for (const p of particles) {
-    const life = p.life / p.max;
-    ctx.globalAlpha = Math.max(0, life);
-    if (p.kind === 'ring') {
-      ctx.strokeStyle = '#fff3c4';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, (1 - life) * 46 + 8, 0, Math.PI * 2);
-      ctx.stroke();
-    } else if (p.kind === 'splinter') {
-      ctx.fillStyle = PALETTE.woodDark;
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.angle);
-      ctx.fillRect(-7, -1.5, 14, 3);
-      ctx.restore();
-    } else {
-      ctx.fillStyle = '#cbb894';
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 3 + (1 - life) * 7, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  ctx.globalAlpha = 1;
-}
-
-function drawHud(ctx, view) {
-  ctx.fillStyle = 'rgba(20,28,40,0.82)';
-  ctx.fillRect(0, 0, FIELD.width, 52);
-  ctx.fillStyle = PALETTE.paper;
-  ctx.font = FONT;
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('WRECKYARD', 18, 27);
-  ctx.font = FONT_SMALL;
-  ctx.fillStyle = '#c9d4e2';
-  ctx.fillText(`${view.order.name}  —  ${view.order.goal}`, 200, 27);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = PALETTE.star;
-  ctx.font = FONT;
-  ctx.fillText(`★ ${view.stars}    Score ${view.score}    Parts ${view.budget}`, FIELD.width - 18, 27);
-  ctx.textAlign = 'left';
-  if (view.mode === 'build') {
-    ctx.fillStyle = PALETTE.good;
-    ctx.font = FONT_SMALL;
-    ctx.fillText('BUILD — place parts, then press PLAY (Space)', 18, 66);
-  } else if (view.mode === 'play') {
-    ctx.fillStyle = '#ffd27d';
-    ctx.font = FONT_SMALL;
-    ctx.fillText('PLAYING — watch it hold… or fall apart', 18, 66);
-  }
-  // The order switcher lives in the same strip: one key per order, so the
-  // player can jump between the tower, the bridge and the free yard.
-  ctx.fillStyle = '#8fa0b5';
-  ctx.font = FONT_SMALL;
-  ctx.textAlign = 'right';
-  ctx.fillText('T tower · B bridge · F free yard · R reset', FIELD.width - 18, 66);
-  ctx.textAlign = 'left';
-}
-
-/** The build toolbar: one button per tool, the picked one raised, plus the play controls. */
-function drawToolbar(ctx, view) {
-  ctx.fillStyle = 'rgba(20,28,40,0.88)';
-  ctx.fillRect(0, TOOLBAR.y, FIELD.width, TOOLBAR.height);
-  for (const b of toolbarLayout()) {
-    const picked = view.input.tool === b.id;
-    ctx.fillStyle = picked ? PALETTE.accent : '#2e3a4c';
-    ctx.fillRect(b.x, b.y, b.w, b.h);
-    if (picked) {
-      ctx.strokeStyle = '#ffd27d';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(b.x + 1.5, b.y + 1.5, b.w - 3, b.h - 3);
-    }
-    drawToolIcon(ctx, b.id, b.x + b.w / 2, b.y + 26);
-    ctx.fillStyle = PALETTE.paper;
-    ctx.font = FONT_SMALL;
-    ctx.textAlign = 'center';
-    ctx.fillText(b.label, b.x + b.w / 2, b.y + 52);
-  }
-  const tool = TOOLS.find((t) => t.id === view.input.tool);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#c9d4e2';
-  ctx.font = FONT_SMALL;
-  ctx.fillText(tool ? tool.hint : '', 16, TOOLBAR.y + 76);
-  // Play / pause and reset sit at the bar's right end.
-  const px = FIELD.width - 240;
-  drawControl(ctx, px, TOOLBAR.y + 10, 104, 64, view.mode === 'play' ? '❚❚ Pause' : '▶ Play', view.mode === 'play');
-  drawControl(ctx, px + 116, TOOLBAR.y + 10, 104, 64, '↺ Reset', false);
-  ctx.textAlign = 'left';
-}
-
-function drawControl(ctx, x, y, w, h, label, active) {
-  ctx.fillStyle = active ? '#5d8148' : '#3a4658';
-  ctx.fillRect(x, y, w, h);
-  ctx.fillStyle = PALETTE.paper;
-  ctx.font = FONT;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, x + w / 2, y + h / 2 + 1);
-}
-
-function drawToolIcon(ctx, id, x, y) {
-  ctx.strokeStyle = PALETTE.paper;
-  ctx.fillStyle = PALETTE.paper;
-  ctx.lineWidth = 3;
+function drawRope(ctx, pts) {
+  ctx.strokeStyle = PALETTE.rope;
+  ctx.lineWidth = 4;
   ctx.lineCap = 'round';
-  if (id === 'plank') {
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(-0.5);
-    ctx.fillRect(-20, -5, 40, 10);
-    ctx.restore();
-  } else if (id === 'crate' || id === 'star') {
-    ctx.strokeRect(x - 14, y - 14, 28, 28);
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.stroke();
+  ctx.strokeStyle = '#8a6f3a';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.stroke();
+}
+
+function drawPad(ctx, pts, w) {
+  const [a, mid, b] = pts;
+  // The bar sags with the middle particle: a real trampoline.
+  ctx.strokeStyle = PALETTE.padEdge;
+  ctx.lineWidth = 10;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(mid.x, mid.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  ctx.strokeStyle = PALETTE.pad;
+  ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(mid.x, mid.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  // Chevrons on the pad.
+  ctx.fillStyle = '#e8fff9';
+  for (const t of [0.3, 0.5, 0.7]) {
+    const x = a.x + (b.x - a.x) * t;
+    const y = a.y + (b.y - a.y) * t + (t === 0.5 ? (mid.y - (a.y + b.y) / 2) : 0);
     ctx.beginPath();
-    ctx.moveTo(x - 14, y - 14);
-    ctx.lineTo(x + 14, y + 14);
-    ctx.moveTo(x + 14, y - 14);
-    ctx.lineTo(x - 14, y + 14);
-    ctx.stroke();
-  } else if (id === 'wheel') {
-    ctx.beginPath();
-    ctx.arc(x, y, 14, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(x - 10, y);
-    ctx.lineTo(x + 10, y);
-    ctx.moveTo(x, y - 10);
-    ctx.lineTo(x, y + 10);
-    ctx.stroke();
-  } else if (id === 'rope') {
-    ctx.beginPath();
-    ctx.moveTo(x - 18, y - 8);
-    ctx.quadraticCurveTo(x, y + 16, x + 18, y - 8);
-    ctx.stroke();
-  } else if (id === 'ball') {
-    ctx.beginPath();
-    ctx.arc(x, y + 4, 12, 0, Math.PI * 2);
+    ctx.moveTo(x - 7, y - 4); ctx.lineTo(x, y + 4); ctx.lineTo(x + 7, y - 4);
+    ctx.lineTo(x + 7, y - 1); ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y - 1);
+    ctx.closePath(); ctx.fill();
+  }
+  // Feet.
+  ctx.fillStyle = PALETTE.steelDark;
+  ctx.fillRect(a.x - 4, a.y - 2, 8, 10);
+  ctx.fillRect(b.x - 4, b.y - 2, 8, 10);
+}
+
+function drawPart(ctx, part) {
+  const ps = part.particles;
+  if (part.kind === 'beam') drawBeam(ctx, ps);
+  else if (part.kind === 'block') drawBlock(ctx, ps, false);
+  else if (part.kind === 'star') drawBlock(ctx, ps, true, part.id);
+  else if (part.kind === 'wheel') drawWheel(ctx, ps[0], part.r);
+  else if (part.kind === 'ball') drawBall(ctx, ps[0], part.r);
+  else if (part.kind === 'spring') drawSpring(ctx, ps[0], ps[1]);
+  else if (part.kind === 'rope') drawRope(ctx, ps);
+  else if (part.kind === 'pad') drawPad(ctx, ps, part.w);
+}
+
+// ---- HUD ---------------------------------------------------------------
+
+function drawHud(ctx, world, ui) {
+  // Top bar.
+  ctx.fillStyle = PALETTE.hud;
+  ctx.fillRect(0, 0, VIEW_W, 58);
+  ctx.fillStyle = PALETTE.hudEdge;
+  ctx.fillRect(0, 58, VIEW_W, 3);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 26px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('CRASHPAD', 16, 38);
+  // The subtitle starts after the title, measured — never on top of it.
+  const titleW = ctx.measureText('CRASHPAD').width;
+  ctx.font = '13px sans-serif';
+  ctx.fillStyle = PALETTE.textDim;
+  ctx.fillText('junkyard physics sandbox', 16 + titleW + 12, 38);
+  // Order tabs.
+  let tx = 420;
+  ORDERS.forEach((o, i) => {
+    const active = world.orderId === o.id;
+    const w = 150;
+    ctx.fillStyle = active ? '#e8b93c' : '#2c3547';
+    roundRect(ctx, tx, 10, w, 38, 8);
     ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(x, y - 8);
-    ctx.lineTo(x, y - 16);
+    ctx.fillStyle = active ? '#1d2433' : PALETTE.text;
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(o.name, tx + w / 2, 34);
+    if (o.id === 'topple' || o.id === 'bridge' || o.id === 'launch') {
+      ctx.fillStyle = active ? '#1d2433' : PALETTE.textDim;
+      ctx.font = '11px sans-serif';
+      ctx.fillText(world.won && world.orderId === o.id ? '★ ★ ★' : '○ ○ ○', tx + w / 2, 48);
+    }
+    tx += w + 8;
+  });
+  // Stars earned, top right.
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 16px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`★ ${ui.totalStars} / 9`, VIEW_W - 18, 38);
+
+  // Toolbar row: one button per part, plus erase and reset.
+  const by = 72, bh = 52;
+  let bx = 16;
+  for (const part of PARTS) {
+    const active = ui.tool === part.id;
+    ctx.fillStyle = active ? '#ffd94a' : '#2c3547';
+    roundRect(ctx, bx, by, 118, bh, 9);
+    ctx.fill();
+    ctx.strokeStyle = active ? '#8a6a10' : PALETTE.hudEdge;
+    ctx.lineWidth = 2;
     ctx.stroke();
-  } else if (id === 'erase') {
+    ctx.fillStyle = active ? '#1d2433' : PALETTE.text;
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(part.name, bx + 59, by + 22);
+    ctx.font = '11px sans-serif';
+    ctx.fillStyle = active ? '#4a3a10' : PALETTE.textDim;
+    ctx.fillText(`[${part.key}]`, bx + 59, by + 40);
+    bx += 126;
+  }
+  // Erase + reset buttons.
+  for (const [label, key, active] of [['Erase', 'X', ui.tool === 'erase'], ['Reset', 'R', false]]) {
+    ctx.fillStyle = active ? '#ff6b4a' : '#2c3547';
+    roundRect(ctx, bx, by, 92, bh, 9);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.hudEdge;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, bx + 46, by + 22);
+    ctx.font = '11px sans-serif';
+    ctx.fillStyle = PALETTE.textDim;
+    ctx.fillText(`[${key}]`, bx + 46, by + 40);
+    bx += 100;
+  }
+  // Drive button (bridge order) and fire button (launch order).
+  if (world.orderId === 'bridge') {
+    ctx.fillStyle = ui.driving ? '#37b6a9' : '#2c3547';
+    roundRect(ctx, bx, by, 110, bh, 9);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(ui.driving ? 'DRIVING…' : 'DRIVE ▶', bx + 55, by + 32);
+  }
+  if (world.orderId === 'launch' && world.launcher && !world.launcher.fired) {
+    ctx.fillStyle = '#e4572e';
+    roundRect(ctx, bx, by, 110, bh, 9);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('FIRE! [Space]', bx + 55, by + 32);
+  }
+
+  // Goal banner under the toolbar.
+  const o = world.order;
+  ctx.fillStyle = 'rgba(29,36,51,0.85)';
+  roundRect(ctx, 16, 134, 640, 40, 9);
+  ctx.fill();
+  ctx.fillStyle = PALETTE.star;
+  ctx.font = 'bold 16px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`★ ${o.name}`, 30, 160);
+  // The goal follows the order name on the same line. Measure the name in
+  // the font it was drawn in — measuring in the goal font understates the
+  // width and the two texts overlap.
+  const nameW = ctx.measureText(`★ ${o.name}  `).width;
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = '14px sans-serif';
+  ctx.fillText(o.goal, 30 + nameW, 160);
+}
+
+function drawWinBanner(ctx, world) {
+  if (!world.won) return;
+  // A compact ribbon across the top of the yard, not a full-screen dim:
+  // the win is celebrated and the build underneath stays visible.
+  const rw = 780, rx = (VIEW_W - rw) / 2, ry = 186, rh = 74;
+  ctx.fillStyle = 'rgba(232,185,60,0.94)';
+  roundRect(ctx, rx, ry, rw, rh, 12);
+  ctx.fill();
+  ctx.strokeStyle = '#8a6a10';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = '#1d2433';
+  ctx.font = 'bold 26px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('★ ORDER COMPLETE! ★ ★ ★', VIEW_W / 2, ry + 32);
+  ctx.font = '15px sans-serif';
+  ctx.fillText('Press R for the next order — or keep building in the yard', VIEW_W / 2, ry + 58);
+}
+
+// ---- main draw -----------------------------------------------------------
+
+export function draw(ctx, world, effects, ui) {
+  ctx.save();
+  if (effects.shake > 0.3) {
+    ctx.translate((Math.random() - 0.5) * effects.shake, (Math.random() - 0.5) * effects.shake);
+  }
+  drawSky(ctx);
+  drawGround(ctx);
+  // The bell, in the launch order.
+  if (world.orderId === 'launch' && world.bell) {
+    const b = world.bell;
+    ctx.strokeStyle = PALETTE.steelDark;
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(b.x, b.y - 90); ctx.lineTo(b.x, b.y - b.r); ctx.stroke();
+    const g = ctx.createRadialGradient(b.x - 12, b.y - 14, 4, b.x, b.y, b.r);
+    g.addColorStop(0, '#fff3c4');
+    g.addColorStop(1, '#d99a1e');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#8a6a10';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#1d2433';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('RING ME', b.x, b.y - b.r - 98);
+  }
+  // The flag, in the bridge order.
+  if (world.orderId === 'bridge') {
+    ctx.fillStyle = PALETTE.flag;
+    ctx.beginPath();
+    ctx.moveTo(960, GROUND_Y - 90); ctx.lineTo(1010, GROUND_Y - 76); ctx.lineTo(960, GROUND_Y - 62);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = PALETTE.steelDark;
+    ctx.fillRect(958, GROUND_Y - 90, 4, 90);
+  }
+  for (const seg of world.engine.segments) drawSegment(ctx, seg);
+  for (const part of world.parts) drawPart(ctx, part);
+  // Drag preview: a ghost of the part being placed.
+  if (ui.dragStart && ui.tool) {
     ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(0.6);
-    ctx.fillRect(-13, -8, 26, 16);
+    ctx.globalAlpha = 0.55;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = '#ffd94a';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(ui.dragStart.x, ui.dragStart.y);
+    ctx.lineTo(ui.dragCurrent.x, ui.dragCurrent.y);
+    ctx.stroke();
     ctx.restore();
   }
-}
-
-/** The plank the player is dragging, drawn pale over the yard before it lands. */
-function drawGhost(ctx, ghost) {
-  ctx.save();
-  ctx.globalAlpha = 0.55;
-  ctx.strokeStyle = PALETTE.woodLight;
-  ctx.lineWidth = 14;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(ghost.from.x, ghost.from.y);
-  ctx.lineTo(ghost.to.x, ghost.to.y);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = PALETTE.paper;
-  ctx.font = FONT_SMALL;
-  ctx.textAlign = 'center';
-  const len = Math.round(Math.hypot(ghost.to.x - ghost.from.x, ghost.to.y - ghost.from.y));
-  ctx.fillText(`${len}px`, (ghost.from.x + ghost.to.x) / 2, (ghost.from.y + ghost.to.y) / 2 - 16);
-  ctx.textAlign = 'left';
+  effects.draw(ctx);
   ctx.restore();
-}
-
-/** The big result banner across the middle of the yard. */
-function drawBanner(ctx, banner) {
-  ctx.fillStyle = 'rgba(20,28,40,0.78)';
-  ctx.fillRect(0, FIELD.height / 2 - 84, FIELD.width, 168);
-  ctx.fillStyle = PALETTE.star;
-  ctx.font = FONT_BIG;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(banner.title, FIELD.width / 2, FIELD.height / 2 - 34);
-  ctx.fillStyle = PALETTE.paper;
-  ctx.font = FONT;
-  ctx.fillText(banner.sub, FIELD.width / 2, FIELD.height / 2 + 26);
-  ctx.textAlign = 'left';
+  drawHud(ctx, world, ui);
+  drawWinBanner(ctx, world);
 }

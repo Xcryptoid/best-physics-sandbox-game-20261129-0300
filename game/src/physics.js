@@ -1,245 +1,284 @@
-// The physics: a verlet point-mass engine. Bodies are clouds of points joined by
-// sticks; a plank is two points and a stick, a crate is four points with a frame,
-// a wheel or a wrecking ball is one heavy point with a radius. Nothing here draws
-// or knows about the game rules — it only moves points and reports what snapped.
-import { AIR_DRAG, BREAK_CRATE, BREAK_PLANK, FIELD, GRAVITY, GROUND_FRICTION, GROUND_Y, SOLVER_PASSES, STEP, WALL_FRICTION } from './config.js';
+// CRASHPAD — verlet physics engine. One job: move particles, solve constraints,
+// and collide with the world. No rendering, no game rules, just motion.
+//
+// A particle is { x, y, ox, oy, invMass, r, pinned }.
+// A constraint is { a, b, rest, stiff } — a distance link solved by relaxation.
+// A spring is { a, b, rest, k } — a soft, stretchy link that pushes back when
+// compressed and pulls when stretched, so it can launch things.
+// A segment is { x1, y1, x2, y2, bounce, friction } — a static wall, ledge or ramp.
+// Circles are particles with r > 0; points have r = 0.
 
-/** A point: position now, position a step ago, inverse mass, radius, pinned flag. */
-export function makePoint(x, y, invMass, radius) {
-  return { x, y, px: x, py: y, invMass, r: radius, pinned: false };
+import { GRAVITY, AIR_DRAG, SOLVER_ITERATIONS } from './config.js';
+
+export function makeParticle(x, y, opts = {}) {
+  return {
+    x, y, ox: x, oy: y,
+    invMass: opts.pinned ? 0 : (opts.invMass ?? 1),
+    r: opts.r ?? 0,
+    pinned: !!opts.pinned,
+    // tag lets the game find a particle again (e.g. a star crate's corner).
+    tag: opts.tag ?? null,
+    // Sleeping: a particle at rest for a while freezes in place (like a
+    // stack of crates nobody has touched) until an impact or a grab wakes
+    // it. Without this, a stack of blocks slowly walks apart, because
+    // point particles cannot rest face-to-face.
+    sleep: false,
+    rest: 0,
+  };
 }
 
-/**
- * A stick: two points held at a rest length. `rope` sticks only pull when
- * stretched (they go slack); rigid sticks push and pull. `kind` names the
- * material so the solver knows when it may snap: 'plank', 'crate' or 'rope'.
- */
-export function makeStick(a, b, kind) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  return { a, b, rest: Math.hypot(dx, dy), kind, rope: kind === 'rope', dead: false };
+export function makeConstraint(a, b, rest, stiff = 1) {
+  return { a, b, rest, stiff };
 }
 
-export function makeWorld() {
-  return { points: [], sticks: [], segments: [], broken: [], time: 0 };
+export function makeSpring(a, b, rest, k = 0.06) {
+  return { a, b, rest, k };
 }
 
-export function addPoint(world, point) {
-  world.points.push(point);
-  return point;
+export function makeSegment(x1, y1, x2, y2, opts = {}) {
+  return {
+    x1, y1, x2, y2,
+    bounce: opts.bounce ?? 0.15,
+    friction: opts.friction ?? 0.35,
+    // kind is drawn differently: 'ground', 'steel', 'wood', 'pad'.
+    kind: opts.kind ?? 'steel',
+    // rest: the side parts live on, as a unit vector (e.g. [0,-1] means
+    // parts rest on top). A segment with a rest side is one-sided: a
+    // particle is always resolved back to that side, so a crate that
+    // spawns exactly on the line can never be ratcheted through it.
+    // Segments without a rest side (vertical walls) stay two-sided.
+    rest: opts.rest ?? null,
+  };
 }
 
-export function addStick(world, stick) {
-  world.sticks.push(stick);
-  return stick;
-}
-
-/**
- * A solid edge: the segment between two points of one rigid part, which other
- * points collide with as a flat face instead of two round dots. Without this a
- * crate stacked on another crate balances on a single point and slides off.
- * `owner` is the set of the part's own points, which never collide with it.
- */
-export function addSegment(world, a, b, owner) {
-  const segment = { a, b, owner };
-  world.segments.push(segment);
-  return segment;
-}
-
-/** Drop every point and stick of a part out of the world. */
-export function removePoints(world, points) {
-  const gone = new Set(points);
-  world.points = world.points.filter((p) => !gone.has(p));
-  world.sticks = world.sticks.filter((s) => !gone.has(s.a) && !gone.has(s.b));
-  world.segments = world.segments.filter((s) => !gone.has(s.a) && !gone.has(s.b));
-}
-
-/** One fixed step: gravity, verlet integration, then the constraint solver. */
-export function stepWorld(world) {
-  const dt2 = STEP * STEP;
-  for (const p of world.points) {
-    if (p.pinned) continue;
-    const vx = (p.x - p.px) * AIR_DRAG;
-    const vy = (p.y - p.py) * AIR_DRAG;
-    p.px = p.x;
-    p.py = p.y;
-    p.x += vx;
-    p.y += vy + GRAVITY * dt2;
+export class Engine {
+  constructor() {
+    this.particles = [];
+    this.constraints = [];
+    this.springs = [];
+    this.segments = [];
+    // Impact events the game turns into dust, sparks and sound:
+    // { x, y, power } collected during this step, drained by the caller.
+    this.impacts = [];
   }
-  for (let pass = 0; pass < SOLVER_PASSES; pass += 1) {
-    solveSticks(world);
-    solveCollisions(world);
-    solveSegments(world);
-    solveBounds(world);
-  }
-  world.time += STEP;
-}
 
-function solveSticks(world) {
-  for (const s of world.sticks) {
-    if (s.dead) continue;
-    const dx = s.b.x - s.a.x;
-    const dy = s.b.y - s.a.y;
+  addParticle(p) { this.particles.push(p); return p; }
+  addConstraint(c) { this.constraints.push(c); return c; }
+  addSpring(s) { this.springs.push(s); return s; }
+  addSegment(s) { this.segments.push(s); return s; }
+
+  removeParticle(p) {
+    const i = this.particles.indexOf(p);
+    if (i >= 0) this.particles.splice(i, 1);
+    this.constraints = this.constraints.filter((c) => c.a !== p && c.b !== p);
+    this.springs = this.springs.filter((s) => s.a !== p && s.b !== p);
+  }
+
+  // A sleeping or pinned particle is an anchor: it does not move.
+  effInv(p) {
+    return (p.pinned || p.sleep) ? 0 : p.invMass;
+  }
+
+  // Wake every particle near (x, y): an impact or a grab stirs the yard.
+  wakeNear(x, y, radius = 260) {
+    for (const p of this.particles) {
+      if (p.sleep && Math.hypot(p.x - x, p.y - y) < radius) {
+        p.sleep = false;
+        p.rest = 0;
+      }
+    }
+  }
+
+  step() {
+    this.impacts.length = 0;
+    const dt2 = 1; // fixed step: positions are in pixels per 1/60s frame.
+    // 1) Integrate: verlet with gravity and air drag. A particle that has
+    //    barely moved for a while falls asleep and freezes in place.
+    for (const p of this.particles) {
+      if (p.pinned || p.sleep) { p.ox = p.x; p.oy = p.y; continue; }
+      const vx = (p.x - p.ox) * AIR_DRAG;
+      const vy = (p.y - p.oy) * AIR_DRAG;
+      if (Math.hypot(vx, vy) < 0.08) {
+        p.rest++;
+        if (p.rest > 45) { p.sleep = true; p.ox = p.x; p.oy = p.y; continue; }
+      } else {
+        p.rest = 0;
+      }
+      p.ox = p.x; p.oy = p.y;
+      p.x += vx;
+      p.y += vy + GRAVITY * dt2;
+    }
+    // 2) Springs: Hooke's law as a position push, so a compressed spring
+    //    throws its load. Damped so it settles instead of jittering forever.
+    //    Springs act by force ONLY — they are never solved as distance
+    //    links, or a stretched spring would snap its load in one step.
+    for (const s of this.springs) {
+      const a = s.a, b = s.b;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 0.0001;
+      const ext = dist - s.rest; // >0 stretched, <0 compressed
+      const f = ext * s.k;
+      const ux = dx / dist, uy = dy / dist;
+      const wa = this.effInv(a) / (this.effInv(a) + this.effInv(b) || 1);
+      const wb = this.effInv(b) / (this.effInv(a) + this.effInv(b) || 1);
+      a.x += ux * f * wa; a.y += uy * f * wa;
+      b.x -= ux * f * wb; b.y -= uy * f * wb;
+    }
+    // 3) Relax the rigid links several times.
+    for (let it = 0; it < SOLVER_ITERATIONS; it++) {
+      for (const c of this.constraints) this.solveLink(c, c.stiff);
+    }
+    // 4) Collide: circles first, segments last. A surface is immovable, so
+    // it gets the last word: nothing a circle push shoves below a segment
+    // can stay there, and a resting crate is never ratcheted through the
+    // floor it stands on.
+    const circles = this.particles.filter((p) => p.r > 0 && !p.pinned && !p.sleep);
+    for (let i = 0; i < circles.length; i++) {
+      for (let j = i + 1; j < circles.length; j++) {
+        this.collideCircles(circles[i], circles[j]);
+      }
+    }
+    // Sleeping circles still block moving ones (a resting crate is solid).
+    const sleepers = this.particles.filter((p) => p.r > 0 && p.sleep);
+    for (const c of circles) {
+      for (const s of sleepers) this.collideCircles(c, s);
+    }
+    for (const p of this.particles) {
+      if (p.pinned || p.sleep) continue;
+      for (const seg of this.segments) this.collideSegment(p, seg);
+    }
+    // 5) A hard impact wakes the neighbourhood, so a hit tower collapses.
+    for (const im of this.impacts) {
+      if (im.power > 2.5) this.wakeNear(im.x, im.y);
+    }
+  }
+
+  solveLink(link, stiff) {
+    const a = link.a, b = link.b;
+    const dx = b.x - a.x, dy = b.y - a.y;
     const dist = Math.hypot(dx, dy) || 0.0001;
-    if (s.rope && dist <= s.rest) continue;
-    const diff = (dist - s.rest) / dist;
-    const total = s.a.invMass + s.b.invMass;
-    if (total === 0) continue;
-    const wa = s.a.invMass / total;
-    const wb = s.b.invMass / total;
-    s.a.x += dx * diff * wa;
-    s.a.y += dy * diff * wa;
-    s.b.x -= dx * diff * wb;
-    s.b.y -= dy * diff * wb;
-    // A rigid stick stretched past its material's limit snaps: the tower falls.
-    const limit = s.kind === 'crate' ? BREAK_CRATE : BREAK_PLANK;
-    if (!s.rope && dist > s.rest * limit) {
-      s.dead = true;
-      world.broken.push({ x: (s.a.x + s.b.x) / 2, y: (s.a.y + s.b.y) / 2, kind: s.kind });
-    }
+    const diff = (dist - link.rest) / dist;
+    const wa = this.effInv(a) / (this.effInv(a) + this.effInv(b) || 1);
+    const wb = this.effInv(b) / (this.effInv(a) + this.effInv(b) || 1);
+    const corr = diff * stiff;
+    a.x += dx * corr * wa; a.y += dy * corr * wa;
+    b.x -= dx * corr * wb; b.y -= dy * corr * wb;
   }
-  if (world.sticks.some((s) => s.dead)) {
-    world.sticks = world.sticks.filter((s) => !s.dead);
-  }
-}
 
-function solveCollisions(world) {
-  const pts = world.points;
-  // Points joined by a stick never collide: the stick already holds them apart,
-  // and their own radii would only fight it (a cart's wheels against its body).
-  const joined = new Set();
-  for (const s of world.sticks) {
-    const a = pts.indexOf(s.a);
-    const b = pts.indexOf(s.b);
-    if (a >= 0 && b >= 0) joined.add(a < b ? `${a}:${b}` : `${b}:${a}`);
-  }
-  for (let i = 0; i < pts.length; i += 1) {
-    const a = pts[i];
-    for (let j = i + 1; j < pts.length; j += 1) {
-      if (joined.has(`${i}:${j}`)) continue;
-      const b = pts[j];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const min = a.r + b.r;
-      const d2 = dx * dx + dy * dy;
-      if (d2 >= min * min || d2 === 0) continue;
-      const dist = Math.sqrt(d2);
-      const push = (min - dist) / dist;
-      const total = a.invMass + b.invMass;
-      if (total === 0) continue;
-      const wa = a.invMass / total;
-      const wb = b.invMass / total;
-      const nx = dx / dist;
-      const ny = dy / dist;
-      a.x -= dx * push * wa;
-      a.y -= dy * push * wa;
-      b.x += dx * push * wb;
-      b.y += dy * push * wb;
-      // Tangential friction: scrub the relative sideways speed so a crate stacked
-      // on two points stays put instead of sliding off like a ball on a ball.
-      const rvx = (b.x - b.px) - (a.x - a.px);
-      const rvy = (b.y - b.py) - (a.y - a.py);
-      const tx = -ny;
-      const ty = nx;
-      const tv = rvx * tx + rvy * ty;
-      const mu = 0.4;
-      a.px -= tx * tv * mu * wa;
-      a.py -= ty * tv * mu * wa;
-      b.px += tx * tv * mu * wb;
-      b.py += ty * tv * mu * wb;
+  collideSegment(p, seg) {
+    const r = p.r;
+    // Swept check: did the particle cross the segment's line this step?
+    // Without this, a fast particle tunnels through a thin segment in one
+    // step and the static check below never sees it. Verlet gives us the
+    // previous position for free, so the crossing is exact.
+    const sdx = seg.x2 - seg.x1, sdy = seg.y2 - seg.y1;
+    const slen = Math.hypot(sdx, sdy) || 0.0001;
+    const nx0 = -sdy / slen, ny0 = sdx / slen;
+    // The side to resolve toward: the segment's rest side when it has one
+    // (parts live on top of the ground, never under it), otherwise the
+    // side the particle was on last step.
+    const restSide = seg.rest
+      ? (seg.rest[0] * nx0 + seg.rest[1] * ny0) >= 0 ? 1 : -1
+      : 0;
+    const d0 = (p.ox - seg.x1) * nx0 + (p.oy - seg.y1) * ny0;
+    const d1 = (p.x - seg.x1) * nx0 + (p.y - seg.y1) * ny0;
+    if (d0 * d1 < 0 || (d0 === 0 && d1 !== 0)) {
+      const f = d0 / (d0 - d1);
+      const cx = p.ox + (p.x - p.ox) * f;
+      const cy = p.oy + (p.y - p.oy) * f;
+      const t = ((cx - seg.x1) * sdx + (cy - seg.y1) * sdy) / (slen * slen);
+      if (t >= -0.02 && t <= 1.02) {
+        // Side it came from: the rest side, else last step's side, else
+        // the side opposite its motion (it crossed in the direction it
+        // is travelling, so it came from the other side).
+        const vn0 = (p.x - p.ox) * nx0 + (p.y - p.oy) * ny0;
+        const side = restSide !== 0 ? restSide
+          : d0 !== 0 ? (d0 >= 0 ? 1 : -1)
+          : (vn0 > 0 ? -1 : 1);
+        const nx = nx0 * side, ny = ny0 * side;
+        const vx = p.x - p.ox, vy = p.y - p.oy;
+        const vn = vx * nx + vy * ny; // negative: moving into the surface
+        const bounce = seg.bounce;
+        const rvx = vx - (1 + bounce) * vn * nx;
+        const rvy = vy - (1 + bounce) * vn * ny;
+        p.x = cx + nx * r;
+        p.y = cy + ny * r;
+        p.ox = p.x - rvx * (1 - seg.friction * 0.15);
+        p.oy = p.y - rvy;
+        if (-vn > 2.2) this.impacts.push({ x: p.x, y: p.y, power: -vn });
+        return;
+      }
+    }
+    // Static check: a slow or resting particle overlapping the segment.
+    // Resolve toward the rest side (or the side it was on last step): a
+    // corner that starts exactly on the line must come back up, never be
+    // ratcheted through it.
+    const dx = seg.x2 - seg.x1, dy = seg.y2 - seg.y1;
+    const len2 = dx * dx + dy * dy || 0.0001;
+    let t = ((p.x - seg.x1) * dx + (p.y - seg.y1) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const cx = seg.x1 + dx * t, cy = seg.y1 + dy * t;
+    const dist = Math.hypot(p.x - cx, p.y - cy);
+    if (dist >= r && r > 0) return;
+    const dPrev = (p.ox - seg.x1) * nx0 + (p.oy - seg.y1) * ny0;
+    const side = restSide !== 0 ? restSide : (dPrev >= 0 ? 1 : -1);
+    const nx = nx0 * side, ny = ny0 * side;
+    // Place the particle at rest distance on the side it belongs to.
+    p.x = cx + nx * r;
+    p.y = cy + ny * r;
+    // Bounce: reflect the velocity along the normal, damped by the segment.
+    const vx = p.x - p.ox, vy = p.y - p.oy;
+    const vn = vx * nx + vy * ny;
+    if (vn < 0) {
+      const bounce = seg.bounce;
+      p.ox = p.x - (vx - (1 + bounce) * vn * nx) * (1 - seg.friction * 0.2);
+      p.oy = p.y - (vy - (1 + bounce) * vn * ny);
+      // Friction along the surface: kill some tangential velocity.
+      const tx = -ny, ty = nx;
+      const vt = (p.x - p.ox) * tx + (p.y - p.oy) * ty;
+      p.ox += tx * vt * seg.friction * 0.3;
+      p.oy += ty * vt * seg.friction * 0.3;
+      const power = -vn;
+      if (power > 2.2) this.impacts.push({ x: p.x, y: p.y, power });
     }
   }
-}
 
-/**
- * Point against solid edge: the closest point on the segment pushes the point
- * out, and the edge's ends take their share of the push by the lever arm, so a
- * wrecking ball shoves a whole crate instead of bouncing off a ghost wall.
- */
-function solveSegments(world) {
-  // Points joined to a segment's ends by a stick (a cart's wheels to its body)
-  // never collide with that segment: the stick already holds them together.
-  const pts = world.points;
-  const joined = new Set();
-  for (const s of world.sticks) {
-    const a = pts.indexOf(s.a);
-    const b = pts.indexOf(s.b);
-    if (a >= 0 && b >= 0) joined.add(a < b ? `${a}:${b}` : `${b}:${a}`);
+  collideCircles(a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 0.0001;
+    const min = a.r + b.r;
+    if (dist >= min) return;
+    // The separation direction: normally the line between the centres.
+    // A nearly-coincident pair has no line — its direction is noise, and
+    // a random nudge topples any stack. So a coincident pair separates
+    // against its relative motion (a falling crate is pushed back up),
+    // or straight up/down when it is barely moving.
+    let nx, ny;
+    if (dist < 1) {
+      const rvx = (a.x - a.ox) - (b.x - b.ox), rvy = (a.y - a.oy) - (b.y - b.oy);
+      const rv = Math.hypot(rvx, rvy);
+      if (rv > 0.1) { nx = -rvx / rv; ny = -rvy / rv; }
+      else { nx = 0; ny = a.y <= b.y ? -1 : 1; }
+    } else {
+      nx = dx / dist; ny = dy / dist;
+    }
+    // A nearly-coincident pair gets only a gentle nudge: two crate corners
+    // stacked exactly on each other must not explode apart.
+    const overlap = Math.min(min - dist, dist < 1 ? 1.5 : min - dist);
+    const wa = this.effInv(a) / (this.effInv(a) + this.effInv(b) || 1);
+    const wb = this.effInv(b) / (this.effInv(a) + this.effInv(b) || 1);
+    a.x -= nx * overlap * wa; a.y -= ny * overlap * wa;
+    b.x += nx * overlap * wb; b.y += ny * overlap * wb;
+    // Tangential friction: damp the relative sliding velocity so a crate
+    // corner balanced on another crate corner grips instead of rolling off.
+    // Without it, no stack of blocks ever stands — every tower topples.
+    const tx = -ny, ty = nx;
+    const rvx = (a.x - a.ox) - (b.x - b.ox), rvy = (a.y - a.oy) - (b.y - b.oy);
+    const vt = rvx * tx + rvy * ty;
+    const damp = 0.25;
+    a.ox += tx * vt * damp * wa; a.oy += ty * vt * damp * wa;
+    b.ox -= tx * vt * damp * wb; b.oy -= ty * vt * damp * wb;
+    const power = overlap;
+    if (power > 1.5) this.impacts.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, power });
   }
-  for (const seg of world.segments) {
-    const ax = seg.a.x;
-    const ay = seg.a.y;
-    const dx = seg.b.x - ax;
-    const dy = seg.b.y - ay;
-    const len2 = dx * dx + dy * dy || 1;
-    // The edge belongs to a whole rigid body: its effective inverse mass is the
-    // body's, not one corner's — a crate weighs four corners, not one.
-    let bodyMass = 0;
-    seg.owner.forEach((q) => { bodyMass += 1 / q.invMass; });
-    const segInv = bodyMass > 0 ? 1 / bodyMass : 0;
-    const ai = pts.indexOf(seg.a);
-    const bi = pts.indexOf(seg.b);
-    for (let i = 0; i < pts.length; i += 1) {
-      const p = pts[i];
-      if (seg.owner.has(p)) continue;
-      if (joined.has(ai < i ? `${ai}:${i}` : `${i}:${ai}`) || joined.has(bi < i ? `${bi}:${i}` : `${i}:${bi}`)) continue;
-      let t = ((p.x - ax) * dx + (p.y - ay) * dy) / len2;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const cx = ax + dx * t;
-      const cy = ay + dy * t;
-      const ox = p.x - cx;
-      const oy = p.y - cy;
-      const min = p.r + 2;
-      const d2 = ox * ox + oy * oy;
-      if (d2 >= min * min || d2 === 0) continue;
-      const dist = Math.sqrt(d2);
-      const push = (min - dist) / dist;
-      const total = p.invMass + segInv;
-      if (total === 0) continue;
-      // Each side moves by its own inverse-mass share: the heavier side less.
-      const wp = p.invMass / total;
-      const ws = segInv / total;
-      p.x += ox * push * wp;
-      p.y += oy * push * wp;
-      seg.a.x -= ox * push * ws * (1 - t);
-      seg.a.y -= oy * push * ws * (1 - t);
-      seg.b.x -= ox * push * ws * t;
-      seg.b.y -= oy * push * ws * t;
-      // Friction along the edge, so a crate resting on a flat face stays put.
-      const nx = ox / dist;
-      const ny = oy / dist;
-      const tx = -ny;
-      const ty = nx;
-      const tv = (p.x - p.px) * tx + (p.y - p.py) * ty;
-      p.px += tx * tv * 0.8;
-      p.py += ty * tv * 0.8;
-    }
-  }
-}
-
-function solveBounds(world) {
-  for (const p of world.points) {
-    if (p.pinned) continue;
-    // Floor: rest on it, and scrub sideways speed so things settle instead of sliding forever.
-    if (p.y + p.r > GROUND_Y) {
-      p.y = GROUND_Y - p.r;
-      p.px += (p.x - p.px) * (1 - GROUND_FRICTION) * 0.5;
-    }
-    if (p.x - p.r < 0) {
-      p.x = p.r;
-      p.px += (p.x - p.px) * (1 - WALL_FRICTION) * 0.5;
-    }
-    if (p.x + p.r > FIELD.width) {
-      p.x = FIELD.width - p.r;
-      p.px += (p.x - p.px) * (1 - WALL_FRICTION) * 0.5;
-    }
-    if (p.y - p.r < 0) {
-      p.y = p.r;
-    }
-  }
-}
-
-/** How fast a point is moving, in pixels per second, for impact effects. */
-export function pointSpeed(p) {
-  return Math.hypot(p.x - p.px, p.y - p.py) / STEP;
 }
