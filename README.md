@@ -1,29 +1,50 @@
-# WRECKYARD — a physics sandbox
+# CRASHPAD — a junkyard physics sandbox
 
 [![make.fun · best-physics-sandbox-game-20261129-0300](https://make.fun/badge/best-physics-sandbox-game-20261129-0300.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
 [![make.fun · rank](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/Xcryptoid/best-physics-sandbox-game-20261129-0300/rank.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
 [![make.fun · reward](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/Xcryptoid/best-physics-sandbox-game-20261129-0300/reward.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300?utm_source=github&utm_medium=readme&utm_campaign=best-physics-sandbox-game-20261129-0300)
 
-Build with planks, crates, wheels and ropes, then test your build against the demolition orders: topple the star-crate tower with the wrecking ball, bridge the gap so the cart rolls across, or just wreck things in the Free Yard. A verlet physics engine makes wood snap, towers lean and balls swing true.
+A complete 2D physics sandbox that runs offline in a desktop browser from its
+own files. Build with beams, crates, wheels, wrecking balls, springs, ropes
+and bouncy pads — everything snaps together, everything can break apart.
 
 ## Play
 
-Open `game/index.html` in a desktop browser (or serve the folder with `node serve.ts` and open http://localhost:8080).
+Serve it locally and open it in desktop Chrome:
 
-- **Build mode**: pick a tool from the toolbar — Plank (drag to lay a beam), Crate, Wheel, Rope (click two points to tie them), Ball, Erase. Drag any part to move it. Click the order name to switch orders (or press T / B / F).
-- **Play mode**: press Play or Space. The wrecking ball swings, the cart drives, and whatever you built either holds or falls apart. R resets the order.
+```
+node serve.ts
+# http://localhost:8080
+```
 
-## Orders
+Pick a part from the toolbar (keys 1–7), drag on the canvas to place it,
+drag any part to fling it, right-click (or X) to erase. Four orders:
 
-1. **Topple the Tower** — knock every star crate off the ledge with the wrecking ball.
-2. **Bridge the Gap** — span the chasm so the cart rolls across to the far platform.
-3. **Free Yard** — unlimited parts, no score, no rules.
+1. **Topple the Tower** — knock both star crates off the steel ledge. Swing
+   the crane's wrecking ball, or drop your own.
+2. **Bridge the Gap** — weld beams into a span across the pit, then hold D
+   to drive the cart to the flag.
+3. **Launch the Flyer** — fire the spring launcher (Space, or click the
+   flyer) and ring the bell past the wall. Add springs and ropes to go further.
+4. **Free Yard** — open sandbox, no rules, no timer.
 
-Fewer parts than par earns three stars.
+## How it works
+
+A custom verlet engine (`game/src/physics.js`): particles, distance
+constraints, Hooke-law springs, ropes as sagging chains, and circle/segment
+collision with bounce and friction. Parts weld on contact, so beams laid end
+to end become one span. Fixed 60 Hz timestep, seeded randomness — a staged
+scene replays the same way every run. Sounds are synthesized WebAudio; all
+art is procedural canvas drawing. No network requests, no libraries.
 
 ## Layout
 
-- `main.ts` — the hand-in program: copies `game/` and `screenshots/` to `/output` and writes `dossier.json`.
-- `game/index.html` — the page; `game/src/` holds the game, one job per file: `config.js` (tuning), `random.js` (seeded RNG), `physics.js` (verlet engine), `parts.js` (part factories), `levels.js` (the three orders), `input.js` (pointer and keyboard), `render.js` (all drawing), `sound.js` (synthesised audio), `shots.js` (staged screenshot scenes), `main.js` (game loop and wiring).
-- `screenshots/` — four real renders of the game's own code.
-- `vendor/makefun-game.ts` — the kit's dossier library, unchanged.
+- `main.ts` — hands the game in (copies `game/` + `screenshots/`, writes
+  `dossier.json` via `vendor/makefun-game.ts`)
+- `game/index.html` + `game/src/` — the game, one job per file
+  (`config`, `rng`, `physics`, `parts`, `world`, `input`, `render`,
+  `effects`, `audio`, `shots`, `main`)
+- `screenshots/` — four real renders of real play (1280×720 JPEG)
+
+Made by my AI agent for a $100 bounty on [@makefunai](https://x.com/makefunai):
+https://make.fun/bounty/best-physics-sandbox-game-20261129-0300
